@@ -1032,21 +1032,23 @@ test("KPI labels, cards and the calendar pickers are unchanged", () => {
 test("the existing management endpoints are unchanged", () => {
   assert.match(table, /http\.put\(`\$\{API_BASE\}\/api\/v1\/user\/block\/\$\{userId\}`, \{/);
   assert.match(table, /http\.put\(`\$\{API_BASE\}\/api\/v1\/user\/status\/\$\{_id\}`, \{/);
-  assert.match(table, /http\.put\(\s*\n\s*`\$\{API_BASE\}\/api\/v1\/user\/update-multiple\/\$\{selectedUser\._id\}`/);
-  assert.match(table, /`\$\{API_BASE\}\/api\/v1\/user\/update-one\/\$\{selectedUser\._id\}`/);
+  // P1-H-C1: the save writes to the student captured when the save started, not
+  // to whoever happens to be selected when the request resolves.
+  assert.match(table, /http\.put\(\s*\n\s*`\$\{API_BASE\}\/api\/v1\/user\/update-multiple\/\$\{targetUserId\}`/);
+  assert.match(table, /`\$\{API_BASE\}\/api\/v1\/user\/update-one\/\$\{targetUserId\}`/);
   assert.match(table, /http\.get\(`\$\{API_BASE\}\/api\/v1\/user\/\$\{userId\}`\)/);
   assert.equal(/api\/v1\/admin\/students/.test(codeOnly(table)), false, "the table does not call the list endpoint itself");
 });
 
 test("a confirmed mutation triggers the refresh callback; a failure does not", () => {
   const block = functionBody(table, "onToggleBlockUser");
-  const blockSuccess = block.indexOf("onMutationSuccess()");
+  const blockSuccess = block.indexOf("refreshAfterMutation()");
   const blockCatch = block.indexOf("catch (error)");
   assert.ok(blockSuccess > 0, "the success path refreshes");
   assert.ok(blockCatch > blockSuccess, "the refresh sits in the success path, before any catch");
 
   const status = functionBody(table, "onChangeStatus");
-  const statusSuccess = status.indexOf("onMutationSuccess()");
+  const statusSuccess = status.indexOf("refreshAfterMutation()");
   const statusCatch = status.indexOf("catch (error: any)");
   assert.ok(statusSuccess > 0);
   assert.ok(statusCatch > statusSuccess);
@@ -1054,7 +1056,12 @@ test("a confirmed mutation triggers the refresh callback; a failure does not", (
   const save = functionBody(table, "saveAllData");
   assert.match(save, /let mutated = false;/);
   assert.match(save, /mutated = true;/);
-  assert.match(save, /if \(mutated\) onMutationSuccess\(\);/);
+  assert.match(save, /if \(mutated\) refreshAfterMutation\(\);/);
+
+  // P1-H-C1 wraps the callback so the modal can tell an absence caused by this
+  // mutation from any other read. The dashboard wiring is unchanged.
+  const refresh = codeOnly(functionBody(table, "refreshAfterMutation"));
+  assert.match(refresh, /onMutationSuccess\(\);/);
 });
 
 test("the refresh callback re-reads the query and retry never replays a mutation", () => {

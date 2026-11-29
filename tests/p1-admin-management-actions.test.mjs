@@ -350,6 +350,11 @@ test("the multi-write save is guarded by a synchronous ref and always released",
     body.indexOf("savingRef.current = true") < body.indexOf("update-multiple"),
     "the guard is taken before the first write"
   );
+  // P1-H-C1: the release moved into a `finally`, so a completed save whose
+  // modal closed still frees the guard for whichever modal is open next.
+  const release = body.slice(body.indexOf("} finally {"));
+  assert.match(release, /savingRef\.current = false/, "released in the finally block");
+  assert.match(release, /setSaving\(false\)/, "the visible saving state is cleared too");
 });
 
 test("the pending controls are disabled so a second click is not even offered", () => {
@@ -369,9 +374,11 @@ test("a partial success still reports the failed write and refreshes after the s
   assert.match(body, /update-multiple/);
   assert.match(body, /update-one/);
   assert.match(body, /mutated = true/, "a successful write marks the batch");
-  assert.match(body, /if \(mutated\) onMutationSuccess\(\);/, "one refresh after everything settled");
+  assert.match(body, /if \(mutated\) refreshAfterMutation\(\);/, "one refresh after everything settled");
   assert.match(body, /toast\.error\("Failed to save new entries\."\)/);
   assert.match(body, /toast\.error\(\s*`Error updating mock:/, "a failed edit is reported as a failure");
+  const refresh = codeOnly(functionBody(table, "refreshAfterMutation"));
+  assert.match(refresh, /onMutationSuccess\(\);/, "the marker still asks the dashboard to refresh");
 });
 
 /* =========================
@@ -382,10 +389,14 @@ test("the open modal adopts the refreshed row so Purchased and Remaining are cur
   const code = codeOnly(table);
   const effectStart = code.indexOf("const fresh = rows.find(");
   assert.ok(effectStart > 0, "the re-sync effect exists");
-  const effect = code.slice(effectStart - 200, effectStart + 200);
+  const effect = code.slice(effectStart - 300, effectStart + 900);
   assert.match(effect, /candidate\._id === selectedUser\._id/, "matched by identity");
   assert.match(effect, /setSelectedUser\(fresh\)/, "the freshest server row wins");
-  assert.match(code, /\}, \[rows, selectedUser\]\);/, "and it reacts to refreshed rows");
+  assert.match(
+    code,
+    /\}, \[rows, loading, error, selectedUser\]\);/,
+    "and it reacts to refreshed rows, the load state and failure state (P1-H-C1)"
+  );
 });
 
 /* =========================
@@ -400,18 +411,238 @@ test("the capped correction is visible instead of being presented as an ordinary
   assert.match(listState.slice(0, 600), /notice: string \| null/);
 });
 
+/* =========================
+   P1-H-C1: LUM-I64 - a save publishes only into its own modal
+   ========================= */
+
+test("a save captures the initiating student and the modal generation before the first write", () => {
+  const body = codeOnly(functionBody(table, "saveAllData"));
+  assert.match(body, /const targetUserId = selectedUser\._id;/, "the student is captured");
+  assert.match(body, /const saveTicket = detailsTicket\.current;/, "the modal generation is captured");
+  assert.match(
+    body,
+    /const isOriginatingModal = \(\) => detailsTicket\.current === saveTicket;/,
+    "publication is gated on the same generation"
+  );
+  assert.ok(
+    body.indexOf("const targetUserId") < body.indexOf("update-multiple"),
+    "the student is captured before the first await"
+  );
+  assert.ok(
+    body.indexOf("const saveTicket") < body.indexOf("update-multiple"),
+    "the generation is captured before the first await"
+  );
+  assert.ok(
+    body.includes("update-multiple/${targetUserId}") && body.includes("update-one/${targetUserId}"),
+    "both writes keep the captured student, not whoever is selected when they resolve"
+  );
+});
+
+test("every modal publication in the save path is gated by the originating modal", () => {
+  const body = codeOnly(functionBody(table, "saveAllData"));
+  assert.equal(
+    body.split("if (isOriginatingModal())").length - 1,
+    2,
+    "one gate per publication block: the added rows/draft, then the edited rows"
+  );
+  assert.match(
+    body,
+    /if \(isOriginatingModal\(\)\) \{\s*setSubmittedItems\(\(prev\) => \[/,
+    "the new history rows are gated"
+  );
+  assert.match(
+    body,
+    /if \(isOriginatingModal\(\)\) \{\s*setSubmittedItems\(\(prev\) => \[[\s\S]{0,600}?setItems\(\[/,
+    "the draft reset is inside the same gate, so another student's draft survives"
+  );
+  assert.match(
+    body,
+    /if \(isOriginatingModal\(\)\) \{\s*setSubmittedItems\(\(prev\) =>\s*prev\.map\(/,
+    "the edited history row is gated"
+  );
+  assert.equal(
+    (body.match(/setSubmittedItems\(/g) || []).length,
+    2,
+    "no unguarded history publication remains"
+  );
+  assert.equal(
+    (body.match(/setItems\(\[/g) || []).length,
+    1,
+    "no unguarded draft reset remains"
+  );
+  assert.equal(
+    /setSelectedUser|setLastMock|setIsModalOpen/.test(body),
+    false,
+    "the save never republishes the modal's selection or latest mock"
+  );
+});
+
+test("closing a modal never cancels or replays the submitted write", () => {
+  const body = codeOnly(functionBody(table, "saveAllData"));
+  assert.equal(
+    (body.match(/if \(savingRef\.current\) return;/g) || []).length,
+    1,
+    "exactly one save at a time, independent of the modal"
+  );
+  assert.equal(
+    /detailsTicket\.current === saveTicket\) return/.test(body),
+    false,
+    "a changed generation suppresses publication only, never the write"
+  );
+  assert.match(body, /\} finally \{/, "release is unconditional");
+});
+
+test("truthful completion feedback is not attributed to the open student", () => {
+  const body = codeOnly(functionBody(table, "saveAllData"));
+  const toasts = body.match(/toast\.(success|error)\([^;\n]*/g) || [];
+  assert.ok(toasts.length >= 3, "the outcomes are still reported");
+  for (const entry of toasts) {
+    assert.equal(/selectedUser|targetUserId|\$\{.*name/.test(entry), false, `toast names a student: ${entry}`);
+  }
+  assert.match(body, /toast\.success\("New mock entries saved\."\)/, "the action is still reported");
+});
+
+test("reopening the same student creates a distinct modal generation", () => {
+  const open = codeOnly(functionBody(table, "onViewDetails"));
+  const close = codeOnly(functionBody(table, "closeModal"));
+  assert.match(open, /detailsTicket\.current \+= 1/, "opening takes a generation");
+  assert.match(close, /detailsTicket\.current \+= 1/, "closing retires it");
+  assert.match(open, /setModalNotice\(null\)/, "an old absence notice is retired on open");
+  assert.match(close, /setModalNotice\(null\)/, "and on an explicit close");
+});
+
+/* =========================
+   P1-H-C1: LUM-I65 - a modal whose student left the result
+   ========================= */
+
+const absenceEffect = () => {
+  const code = codeOnly(table);
+  const start = code.indexOf("const previousRows = lastRowsRef.current;");
+  assert.ok(start > 0, "the absence-aware effect exists");
+  const end = code.indexOf("}, [rows, loading, error, selectedUser]);", start);
+  assert.ok(end > start, "the effect closes");
+  return code.slice(start, end + "}, [rows, loading, error, selectedUser]);".length);
+};
+
+test("the absence notice is stated once and rendered as a status", () => {
+  assert.match(
+    table,
+    /MODAL_ABSENT_NOTICE =\s*\n?\s*"The student's information has changed and is no longer in the current results\."/
+  );
+  assert.match(
+    codeOnly(table),
+    /\{modalNotice && !loading && !error && \(\s*<div role="status"/,
+    "the notice is visible and announced, and only for a completed page"
+  );
+});
+
+test("absence is only acted on for a completed page published by a mutation refresh", () => {
+  const effect = absenceEffect();
+  assert.match(effect, /if \(loading\) return;/, "a loading page is never evidence of absence");
+  assert.match(effect, /if \(error\) \{/, "a failed refresh is never evidence of absence");
+  assert.match(
+    effect,
+    /const refreshFollowedMutation = awaitingMutationRefreshRef\.current;/,
+    "the page must belong to a mutation refresh"
+  );
+  assert.match(effect, /if \(!refreshFollowedMutation\) return;/, "an unrelated read cannot close the modal");
+  assert.match(effect, /if \(previousRows === rows\) return;/, "the same page re-rendered is not a new result");
+  assert.ok(
+    effect.indexOf("if (loading) return;") < effect.indexOf("MODAL_ABSENT_NOTICE"),
+    "every guard precedes the close"
+  );
+  assert.ok(
+    effect.indexOf("if (error) {") < effect.indexOf("MODAL_ABSENT_NOTICE"),
+    "a failure cannot close the modal"
+  );
+});
+
+test("every confirmed mutation marks the refresh it triggers", () => {
+  for (const name of ["onToggleBlockUser", "onChangeStatus", "saveAllData"]) {
+    assert.match(
+      codeOnly(functionBody(table, name)),
+      /refreshAfterMutation\(\)/,
+      `${name} refreshes through the marker`
+    );
+  }
+  const helper = codeOnly(functionBody(table, "refreshAfterMutation"));
+  assert.match(helper, /awaitingMutationRefreshRef\.current = true;/, "the refresh is marked");
+  assert.match(helper, /onMutationSuccess\(\);/, "the dashboard still re-reads the query");
+  assert.equal(
+    (codeOnly(table).match(/onMutationSuccess\(\)/g) || []).length,
+    1,
+    "no mutation refreshes around the marker"
+  );
+});
+
+test("an absence close invalidates the modal identity before it disappears", () => {
+  const effect = absenceEffect();
+  assert.match(effect, /detailsTicket\.current \+= 1;/, "the generation is retired");
+  assert.match(effect, /setSelectedUser\(null\)/);
+  assert.match(effect, /setIsModalOpen\(false\)/);
+  assert.match(effect, /setSubmittedItems\(\[\]\)/, "the history is cleared with the identity");
+  assert.match(effect, /setLastMock\(null\)/);
+  assert.match(effect, /setModalNotice\(MODAL_ABSENT_NOTICE\)/);
+});
+
+/* =========================
+   Executed: the page the absence logic relies on
+   ========================= */
+
+test("the previous page survives a loading state and a failure, so absence only follows a completion", async () => {
+  const h = harness();
+  const query = q({ pageSize: 10 });
+  const first = h.controller.request(query);
+  h.call(0).resolve({ data: listPayload(query, { users: [row("a")], total: 1 }) });
+  await first;
+  const servedUsers = h.last().result.users;
+  assert.equal(servedUsers.length, 1);
+
+  // A refresh keeps the old rows while it is in flight ...
+  const refresh = h.controller.refresh();
+  assert.equal(h.last().loading, true, "the refresh is loading");
+  assert.equal(h.last().result.users, servedUsers, "rows are retained while loading");
+
+  // ... and after a failure. Only a completion can change the rows.
+  h.call(1).reject(new Error("read failed"));
+  await refresh;
+  assert.equal(h.last().error, students.STUDENT_LIST_ERROR_MESSAGE);
+  assert.equal(h.last().loading, false);
+  assert.equal(h.last().result.users, servedUsers, "rows are retained after a failure");
+});
+
+test("every successful page is a new array, so a new result is distinguishable", async () => {
+  const h = harness();
+  const query = q({ pageSize: 10 });
+  const first = h.controller.request(query);
+  h.call(0).resolve({ data: listPayload(query, { users: [row("a")], total: 1 }) });
+  await first;
+  const firstUsers = h.last().result.users;
+
+  const second = h.controller.refresh();
+  h.call(1).resolve({ data: listPayload(query, { users: [row("a")], total: 1 }) });
+  await second;
+  assert.notEqual(h.last().result.users, firstUsers, "the completed page is a new array");
+  assert.equal(h.last().result.users[0]._id, "a", "with the freshest row");
+});
+
 test("no management endpoint, payload or new request shape was introduced", () => {
   const code = codeOnly(table);
   const endpoints = [
     "/api/v1/user/${userId}",
     "/api/v1/user/block/${userId}",
     "/api/v1/user/status/${_id}",
-    "/api/v1/user/update-multiple/${selectedUser._id}",
-    "/api/v1/user/update-one/${selectedUser._id}",
+    "/api/v1/user/update-multiple/${targetUserId}",
+    "/api/v1/user/update-one/${targetUserId}",
   ];
   for (const endpoint of endpoints) {
     assert.ok(code.includes(endpoint), `unchanged endpoint: ${endpoint}`);
   }
+  assert.match(
+    codeOnly(functionBody(table, "saveAllData")),
+    /const targetUserId = selectedUser\._id;/,
+    "the captured student id is the one written to"
+  );
   assert.equal(/http\.(patch|delete)\(/.test(code), false, "no new verb is used");
   assert.equal(
     (code.match(/http\.(get|put)\(/g) || []).length,

@@ -22,6 +22,15 @@ import {
 // may lack a status; contactNo can be a number or a string).
 export type User = StudentRow;
 
+/**
+ * Shown when the student whose modal is open is no longer part of the current
+ * result after a confirmed mutation refreshed the page (P1-H-C1 / LUM-I65).
+ * The modal is closed instead of keeping the snapshot it was opened with, so a
+ * status that no longer matches the row is never displayed as current.
+ */
+export const MODAL_ABSENT_NOTICE =
+  "The student's information has changed and is no longer in the current results.";
+
 // ✅ Define Table Item Interface
 interface ItemType {
   mockType: string;
@@ -103,14 +112,62 @@ const TableAdmin = ({
   const [pendingRowIds, setPendingRowIds] = useState<string[]>([]);
   const savingRef = useRef(false);
   const [saving, setSaving] = useState(false);
+  // The last page the dashboard published. A modal may only be closed for
+  // absence when a *new* completed page arrives; the dashboard keeps the
+  // previous rows while a request loads or fails, so a re-render of the same
+  // page must never be mistaken for an empty result (P1-H-C1 / LUM-I65).
+  const lastRowsRef = useRef<StudentRow[] | null>(null);
+  // Set when a confirmed mutation asks the dashboard to refresh the current
+  // query. Absence is only acted on for the page that refresh publishes, never
+  // for an unrelated read (P1-H-C1 / LUM-I65).
+  const awaitingMutationRefreshRef = useRef(false);
+  // Visible, non-error explanation for closing the modal after its student left
+  // the current result. Kept separate from the dashboard's page-correction
+  // `notice` prop, which this component does not own.
+  const [modalNotice, setModalNotice] = useState<string | null>(null);
   // A confirmed mutation refreshes the server page; the open modal must follow
   // the refreshed row (Purchased / Remaining / Status) instead of keeping the
-  // snapshot it was opened with.
+  // snapshot it was opened with. When the refreshed page no longer contains the
+  // student, the modal is closed with a notice rather than showing stale data.
   useEffect(() => {
-    if (!selectedUser) return;
+    const previousRows = lastRowsRef.current;
+    lastRowsRef.current = rows;
+
+    if (!selectedUser) {
+      awaitingMutationRefreshRef.current = false;
+      return;
+    }
+
     const fresh = rows.find((candidate) => candidate._id === selectedUser._id);
-    if (fresh && fresh !== selectedUser) setSelectedUser(fresh);
-  }, [rows, selectedUser]);
+    // A loading page, a failed refresh or an unchanged page is never evidence of
+    // absence: the dashboard retains its previous result in all three cases.
+    if (loading) return;
+    if (error) {
+      awaitingMutationRefreshRef.current = false;
+      return;
+    }
+    if (fresh) {
+      awaitingMutationRefreshRef.current = false;
+      if (fresh !== selectedUser) setSelectedUser(fresh);
+      return;
+    }
+
+    // Absence is only actionable for the page a confirmed mutation refresh
+    // published, and only once per published page.
+    const refreshFollowedMutation = awaitingMutationRefreshRef.current;
+    awaitingMutationRefreshRef.current = false;
+    if (!refreshFollowedMutation) return;
+    if (previousRows === rows) return;
+
+    // Invalidate the modal identity and close it. The student is not in the
+    // authoritative current result, so the opening snapshot must not be shown.
+    detailsTicket.current += 1;
+    setSelectedUser(null);
+    setIsModalOpen(false);
+    setSubmittedItems([]);
+    setLastMock(null);
+    setModalNotice(MODAL_ABSENT_NOTICE);
+  }, [rows, loading, error, selectedUser]);
 
   const [items, setItems] = useState<ItemType[]>([
     {
@@ -158,12 +215,15 @@ const TableAdmin = ({
 
   const onViewDetails = (user: User) => {
     // A new ticket invalidates every earlier details request, and the previous
-    // student's history is cleared before the new one is displayed.
+    // student's history is cleared before the new one is displayed. The ticket
+    // also starts a new modal identity generation for save publications.
     detailsTicket.current += 1;
     setSelectedUser(user);
     setIsModalOpen(true);
     setSubmittedItems([]);
     setLastMock(null);
+    // A notice about a previous selection belongs to that selection only.
+    setModalNotice(null);
     fetchUserMockData(user._id, detailsTicket.current);
   };
 
@@ -174,6 +234,7 @@ const TableAdmin = ({
     setIsModalOpen(false);
     setSubmittedItems([]);
     setLastMock(null);
+    setModalNotice(null);
   };
 
   const updateItem = (index: number, field: keyof ItemType, value: string) => {
@@ -225,6 +286,14 @@ const TableAdmin = ({
     setPendingRowIds([...pendingRowsRef.current]);
   };
 
+  // A confirmed mutation re-reads the current server query. Marking the refresh
+  // lets the modal distinguish "the student left the result because of this
+  // mutation" from "a read happened to arrive" (P1-H-C1 / LUM-I65).
+  const refreshAfterMutation = (): void => {
+    awaitingMutationRefreshRef.current = true;
+    onMutationSuccess();
+  };
+
   // Block/Unblock. The row object is passed in because there is no local list
   // to look it up in any more. A successful mutation refreshes the authoritative
   // server query, so the matching count and the row set follow the change (a
@@ -238,7 +307,7 @@ const TableAdmin = ({
         isDeleted: !user.isDeleted,
       });
       toast.success(`User ${newStatus} successfully`);
-      onMutationSuccess();
+      refreshAfterMutation();
     } catch (error) {
       console.error("Error toggling user block status:", error);
       toast.error("Failed to toggle user block status");
@@ -258,7 +327,7 @@ const TableAdmin = ({
         toast("✅ User status updated successfully!");
         // A status change alters both the row and the matching count of a
         // status-filtered query, so the server query is refreshed.
-        onMutationSuccess();
+        refreshAfterMutation();
       } else {
         throw new Error(`Unexpected response: ${response.status}`);
       }
@@ -304,6 +373,17 @@ const TableAdmin = ({
     // Deterministic guard: a ref is checked synchronously, so two clicks in the
     // same tick cannot both start this multi-write workflow.
     if (savingRef.current) return;
+
+    // The mutation and every publication it makes belong to the modal that
+    // started it. `detailsTicket` is bumped whenever the modal opens or closes
+    // (including reopening the same student), so a save that completes after
+    // its modal went away must publish nothing into whichever modal is open by
+    // then (P1-H-C1 / LUM-I64). The student id is captured for the same reason:
+    // the running save keeps writing to the student the Admin acted on.
+    const targetUserId = selectedUser._id;
+    const saveTicket = detailsTicket.current;
+    const isOriginatingModal = () => detailsTicket.current === saveTicket;
+
     savingRef.current = true;
     setSaving(true);
 
@@ -311,98 +391,108 @@ const TableAdmin = ({
     // save refreshes the server page once, after every write has settled.
     let mutated = false;
 
-    const newItems = items.filter(
-      (item) =>
-        item.mockType &&
-        item.testType &&
-        item.mock &&
-        item.transactionId &&
-        item.mrValidation
-    );
+    try {
+      const newItems = items.filter(
+        (item) =>
+          item.mockType &&
+          item.testType &&
+          item.mock &&
+          item.transactionId &&
+          item.mrValidation
+      );
 
-    if (newItems.length > 0) {
-      try {
-        const response = await http.put(
-          `${API_BASE}/api/v1/user/update-multiple/${selectedUser._id}`,
-          {
-            mocks: newItems.map((item) => ({
-              ...item,
-              mrValidationExpiry: getFutureISODate(item.mrValidation),
-              mrValidation: item.mrValidation,
-            })),
-          }
-        );
-        if (response.data.success) {
-          toast.success("New mock entries saved.");
-          mutated = true;
-          setSubmittedItems((prev) => [
-            ...prev,
-            ...newItems.map((item) => ({ ...item, isEditing: false })),
-          ]);
-          setItems([
+      if (newItems.length > 0) {
+        try {
+          const response = await http.put(
+            `${API_BASE}/api/v1/user/update-multiple/${targetUserId}`,
             {
-              mockType: "",
-              testType: "",
-              testSystem: "",
-              mock: "",
-              transactionId: "",
-              mrValidation: "",
-            },
-          ]);
-        }
-      } catch (err) {
-        toast.error("Failed to save new entries.");
-      }
-    }
-
-    const editedItems = submittedItems.filter((item) => item.isEditing);
-
-    for (const edited of editedItems) {
-      try {
-        const payload = {
-          updatedMock: {
-            mockType: edited.mockType.trim(),
-            testType: edited.testType.trim(),
-            testSystem: edited.testSystem?.trim() || "",
-            mock: String(Math.abs(Number(edited.mock))),
-            transactionId: edited.transactionId.trim(),
-            mrValidation: edited.mrValidation,
-            mrValidationExpiry: getFutureISODate(edited.mrValidation),
-          },
-          transactionId: edited.transactionId.trim(),
-        };
-
-        const res = await http.put(
-          `${API_BASE}/api/v1/user/update-one/${selectedUser._id}`,
-          payload
-        );
-
-        if (res.data.success) {
-          toast.success(`Mock updated: ${edited.transactionId}`);
-          mutated = true;
-          setSubmittedItems((prev) =>
-            prev.map((item) =>
-              item.transactionId === edited.transactionId
-                ? { ...res.data.updatedMock, isEditing: false }
-                : item
-            )
+              mocks: newItems.map((item) => ({
+                ...item,
+                mrValidationExpiry: getFutureISODate(item.mrValidation),
+                mrValidation: item.mrValidation,
+              })),
+            }
           );
-        } else {
-          toast.error(`Failed to update mock: ${edited.transactionId}`);
+          if (response.data.success) {
+            toast.success("New mock entries saved.");
+            mutated = true;
+            if (isOriginatingModal()) {
+              setSubmittedItems((prev) => [
+                ...prev,
+                ...newItems.map((item) => ({ ...item, isEditing: false })),
+              ]);
+              setItems([
+                {
+                  mockType: "",
+                  testType: "",
+                  testSystem: "",
+                  mock: "",
+                  transactionId: "",
+                  mrValidation: "",
+                },
+              ]);
+            }
+          }
+        } catch (err) {
+          toast.error("Failed to save new entries.");
         }
-      } catch (err: any) {
-        toast.error(
-          `Error updating mock: ${edited.transactionId}\n${
-            err.response?.data?.message || err.message
-          }`
-        );
       }
+
+      const editedItems = submittedItems.filter((item) => item.isEditing);
+
+      for (const edited of editedItems) {
+        try {
+          const payload = {
+            updatedMock: {
+              mockType: edited.mockType.trim(),
+              testType: edited.testType.trim(),
+              testSystem: edited.testSystem?.trim() || "",
+              mock: String(Math.abs(Number(edited.mock))),
+              transactionId: edited.transactionId.trim(),
+              mrValidation: edited.mrValidation,
+              mrValidationExpiry: getFutureISODate(edited.mrValidation),
+            },
+            transactionId: edited.transactionId.trim(),
+          };
+
+          const res = await http.put(
+            `${API_BASE}/api/v1/user/update-one/${targetUserId}`,
+            payload
+          );
+
+          if (res.data.success) {
+            toast.success(`Mock updated: ${edited.transactionId}`);
+            mutated = true;
+            if (isOriginatingModal()) {
+              setSubmittedItems((prev) =>
+                prev.map((item) =>
+                  item.transactionId === edited.transactionId
+                    ? { ...res.data.updatedMock, isEditing: false }
+                    : item
+                )
+              );
+            }
+          } else {
+            toast.error(`Failed to update mock: ${edited.transactionId}`);
+          }
+        } catch (err: any) {
+          toast.error(
+            `Error updating mock: ${edited.transactionId}\n${
+              err.response?.data?.message || err.message
+            }`
+          );
+        }
+      }
+
+      if (mutated) refreshAfterMutation();
+    } finally {
+      // Release the single-save guard in every outcome, including a modal that
+      // changed while the write was in flight. Nothing here is tied to the
+      // modal identity, so a stale completion can never clear a newer save's
+      // state: the ref allows only one save at a time.
+      savingRef.current = false;
+      setSaving(false);
     }
-
-    if (mutated) onMutationSuccess();
-
-    savingRef.current = false;
-    setSaving(false);
   };
 
   return (
@@ -504,6 +594,11 @@ const TableAdmin = ({
       {notice && !loading && !error && (
         <div role="status" className="mb-2 text-xs sm:text-sm text-amber-700">
           {notice}
+        </div>
+      )}
+      {modalNotice && !loading && !error && (
+        <div role="status" className="mb-2 text-xs sm:text-sm text-amber-700">
+          {modalNotice}
         </div>
       )}
 
