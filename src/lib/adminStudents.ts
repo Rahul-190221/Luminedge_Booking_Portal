@@ -36,6 +36,20 @@ export type StudentAccountState = (typeof STUDENT_ACCOUNT_STATES)[number];
 /** Approved (P1-A) debounce window for the search box. */
 export const SEARCH_DEBOUNCE_MS = 400;
 
+/**
+ * How many automatic page corrections one request may perform (P1-G).
+ *
+ * The first correction asks for the server's own `totalPages`; if the
+ * population shrinks again before that response, the second correction asks for
+ * page 1, which is always valid because `totalPages >= 1`. The loop is therefore
+ * bounded at two corrections (three requests) and can always terminate.
+ */
+export const MAX_PAGE_CORRECTIONS = 2;
+
+/** Shown when the requested page disappeared and page 1 had to be used. */
+export const PAGE_OUT_OF_RANGE_NOTICE =
+  "The requested page is no longer available. Showing the first page.";
+
 /** The backend rejects longer terms rather than truncating them. */
 export const MAX_SEARCH_LENGTH = 100;
 
@@ -116,12 +130,19 @@ export type StudentListState = {
   result: StudentListResult | null;
   loading: boolean;
   error: string | null;
+  /**
+   * A visible, non-error explanation of a bounded page correction (P1-G).
+   * `null` for an ordinary successful page, so an impossible page is never
+   * presented as if it were the page the admin asked for.
+   */
+  notice: string | null;
 };
 
 export const initialStudentListState = (loading = false): StudentListState => ({
   result: null,
   loading,
   error: null,
+  notice: null,
 });
 
 /* =========================
@@ -351,9 +372,9 @@ const sameQuery = (a: StudentListQuery | null, b: StudentListQuery): boolean =>
  *    earlier page/search can never overwrite a newer one, and an older request's
  *    completion cannot clear a newer request's loading flag;
  *  - an aborted or superseded request emits nothing at all;
- *  - an out-of-range page is corrected ONCE using the backend's `totalPages`,
- *    without retrying when page 1 is already the valid answer for an empty
- *    population;
+ *  - an out-of-range page is corrected at most twice: first via the backend's
+ *    `totalPages`, then via page 1, which is always valid. An impossible page is
+ *    never published as an ordinary successful result, and no loop is possible;
  *  - a malformed response is an error, never an empty page.
  */
 export const createStudentListController = ({
@@ -374,7 +395,8 @@ export const createStudentListController = ({
 
   const run = async (
     query: StudentListQuery,
-    allowCorrection: boolean
+    correctionsLeft: number,
+    notice: string | null = null
   ): Promise<StudentListResult | null> => {
     lastQuery = query;
 
@@ -396,11 +418,12 @@ export const createStudentListController = ({
       emit({
         loading: false,
         error: error instanceof StudentQueryError ? error.message : STUDENT_LIST_ERROR_MESSAGE,
+        notice: null,
       });
       return null;
     }
 
-    emit({ loading: true, error: null });
+    emit({ loading: true, error: null, notice: null });
 
     try {
       const response = await client.get(url, { params, signal: controller.signal });
@@ -409,25 +432,28 @@ export const createStudentListController = ({
       const parsed = parseStudentListResponse(response?.data, query);
       if (!parsed) {
         served = null;
-        emit({ loading: false, error: STUDENT_LIST_ERROR_MESSAGE });
+        emit({ loading: false, error: STUDENT_LIST_ERROR_MESSAGE, notice: null });
         return null;
       }
 
       // The browser asked for a page the query no longer reaches (a mutation or
-      // a concurrent registration moved the last page). Refetch once from the
-      // backend's own totalPages. Page 1 is always valid, so an empty population
-      // never triggers a correction.
-      if (allowCorrection && parsed.page > parsed.totalPages) {
-        return run({ ...query, page: parsed.totalPages }, false);
+      // a concurrent registration moved the last page). Correct at most twice:
+      // once to the backend's own totalPages, then to page 1, which is always a
+      // valid request. Nothing impossible is ever published.
+      if (correctionsLeft > 0 && parsed.page > parsed.totalPages) {
+        const target = correctionsLeft === MAX_PAGE_CORRECTIONS ? parsed.totalPages : 1;
+        const nextNotice =
+          correctionsLeft === MAX_PAGE_CORRECTIONS ? null : PAGE_OUT_OF_RANGE_NOTICE;
+        return run({ ...query, page: target }, correctionsLeft - 1, nextNotice);
       }
 
       served = { ...query, page: parsed.page };
-      emit({ result: parsed, loading: false, error: null });
+      emit({ result: parsed, loading: false, error: null, notice });
       return parsed;
     } catch {
       if (!isLatest()) return null;
       served = null;
-      emit({ loading: false, error: STUDENT_LIST_ERROR_MESSAGE });
+      emit({ loading: false, error: STUDENT_LIST_ERROR_MESSAGE, notice: null });
       return null;
     } finally {
       // Never clear the flag of a newer request.
@@ -436,9 +462,9 @@ export const createStudentListController = ({
   };
 
   return {
-    request: (query) => run(query, true),
-    refresh: () => run(lastQuery, true),
-    retry: () => run(lastQuery, true),
+    request: (query) => run(query, MAX_PAGE_CORRECTIONS),
+    refresh: () => run(lastQuery, MAX_PAGE_CORRECTIONS),
+    retry: () => run(lastQuery, MAX_PAGE_CORRECTIONS),
     cancel: () => {
       generation += 1;
       if (inFlight) inFlight.abort();

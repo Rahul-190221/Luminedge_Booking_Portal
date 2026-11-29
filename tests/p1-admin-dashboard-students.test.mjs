@@ -124,6 +124,12 @@ const harness = () => {
 
 const q = (overrides = {}) => ({ ...students.DEFAULT_STUDENT_QUERY, ...overrides });
 
+/** Settle the controller chain until the next request exists. */
+const untilCall = async (h, index, limit = 64) => {
+  for (let i = 0; i < limit && h.client.calls.length <= index; i += 1) await Promise.resolve();
+  assert.ok(h.client.calls.length > index, "call " + index + " was issued");
+};
+
 /* =========================
    API contract
    ========================= */
@@ -538,22 +544,34 @@ test("page 1 is the valid answer for an empty population, so no correction is ma
   assert.equal(result.total, 0);
 });
 
-test("a second out-of-range answer is published without a third request", async () => {
+test("a second out-of-range answer is corrected to page 1 and never published as an impossible page", async () => {
   const h = harness();
   const query = q({ page: 9, pageSize: 20 });
   const pending = h.controller.request(query);
 
   h.call(0).resolve({ data: listPayload(query, { users: [], total: 41, totalPages: 3 }) });
-  await Promise.resolve();
-  await Promise.resolve();
+  await untilCall(h, 1);
+  assert.equal(h.client.calls.length, 2, "one automatic correction");
+  assert.equal(h.call(1).config.params.page, "3");
+
+  // The population shrank again before the corrected page could be served.
   h.call(1).resolve({
-    data: listPayload({ ...query, page: 3 }, { users: [], total: 41, totalPages: 2 }),
+    data: listPayload({ ...query, page: 3 }, { users: [], total: 21, totalPages: 2 }),
+  });
+  await untilCall(h, 2);
+  assert.equal(h.client.calls.length, 3, "the bounded second correction");
+  assert.equal(h.call(2).config.params.page, "1", "page 1 is always valid");
+
+  h.call(2).resolve({
+    data: listPayload({ ...query, page: 1 }, { users: [row("a")], total: 21, totalPages: 2 }),
   });
   const result = await pending;
 
-  assert.equal(h.client.calls.length, 2, "exactly one correction attempt");
-  assert.equal(result.page, 3);
-  assert.equal(result.totalPages, 2);
+  assert.equal(h.client.calls.length, 3, "no further correction is possible");
+  assert.equal(result.page, 1, "the impossible page was never published");
+  assert.equal(h.last().error, null);
+  assert.equal(h.last().notice, students.PAGE_OUT_OF_RANGE_NOTICE, "the fallback is visible");
+  assert.equal(h.controller.matchesServed({ ...query, page: 1 }), true);
 });
 
 test("a filtered query keeps the population count while the matching count shrinks", async () => {
@@ -1063,7 +1081,9 @@ test("the details modal still exposes the existing fields", () => {
   ]) {
     assert.equal(table.includes(label), true, `modal field preserved: ${label}`);
   }
-  assert.match(table, /fetchUserMockData\(user\._id\)/);
+  // P1-G: the details request now carries the identity ticket, so only the
+  // selection that owns the modal may publish. The field set above is unchanged.
+  assert.match(table, /fetchUserMockData\(user\._id, detailsTicket\.current\)/);
 });
 
 test("only the Admin dashboard consumes TableAdmin", () => {

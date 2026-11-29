@@ -392,6 +392,7 @@ const DashboardPage = () => {
             rows={rows}
             loading={listState.loading}
             error={listState.error}
+            notice={listState.notice}
             total={total}
             totalPopulation={totalPopulation}
             totalPages={totalPages}

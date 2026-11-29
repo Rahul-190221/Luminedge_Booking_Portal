@@ -1,7 +1,7 @@
 "use client";
 import http from "@/lib/http";
 import { API_BASE } from "@/lib/config";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { AiOutlineEye } from "react-icons/ai";
 import { FiDownload } from "react-icons/fi";
@@ -49,6 +49,8 @@ interface TableAdminProps {
   rows: StudentRow[];
   loading: boolean;
   error: string | null;
+  /** Non-error explanation of a bounded page correction (P1-G). */
+  notice?: string | null;
   total: number;
   totalPopulation: number;
   totalPages: number;
@@ -69,6 +71,7 @@ const TableAdmin = ({
   rows,
   loading,
   error,
+  notice,
   total,
   totalPopulation,
   totalPages,
@@ -89,6 +92,25 @@ const TableAdmin = ({
   const [testType, setTestType] = useState<string>("");
   const [testSystem, setTestSystem] = useState<string>("");
   const [lastMock, setLastMock] = useState<ItemType | null>(null);
+  // Identity guard for the details request (P1-G): only the ticket that belongs
+  // to the currently selected student may publish. A slow response for a
+  // previously selected student, or one that arrives after the modal closed,
+  // must never be shown under another student.
+  const detailsTicket = useRef(0);
+  // One in-flight mutation per row, and one save at a time: a double click must
+  // not submit the same write twice (P1-G).
+  const pendingRowsRef = useRef<Set<string>>(new Set());
+  const [pendingRowIds, setPendingRowIds] = useState<string[]>([]);
+  const savingRef = useRef(false);
+  const [saving, setSaving] = useState(false);
+  // A confirmed mutation refreshes the server page; the open modal must follow
+  // the refreshed row (Purchased / Remaining / Status) instead of keeping the
+  // snapshot it was opened with.
+  useEffect(() => {
+    if (!selectedUser) return;
+    const fresh = rows.find((candidate) => candidate._id === selectedUser._id);
+    if (fresh && fresh !== selectedUser) setSelectedUser(fresh);
+  }, [rows, selectedUser]);
 
   const [items, setItems] = useState<ItemType[]>([
     {
@@ -114,9 +136,11 @@ const TableAdmin = ({
     "Pearson PTE": ["AIWAS", "TCY", "Alfa"],
   };
 
-  const fetchUserMockData = async (userId: string) => {
+  const fetchUserMockData = async (userId: string, ticket: number) => {
     try {
       const response = await http.get(`${API_BASE}/api/v1/user/${userId}`);
+      // A newer selection (or a closed modal) owns the panel now.
+      if (ticket !== detailsTicket.current) return;
       if (response.status === 200 && response.data.success) {
         setSubmittedItems(response.data.mocks || []);
         setLastMock(response.data.lastMock || null);
@@ -126,21 +150,30 @@ const TableAdmin = ({
         toast.error("No mock data found for this user.");
       }
     } catch (error) {
+      if (ticket !== detailsTicket.current) return;
       console.error("Error fetching user mock data:", error);
       toast.error("Failed to load user mock data.");
     }
   };
 
   const onViewDetails = (user: User) => {
+    // A new ticket invalidates every earlier details request, and the previous
+    // student's history is cleared before the new one is displayed.
+    detailsTicket.current += 1;
     setSelectedUser(user);
     setIsModalOpen(true);
-    fetchUserMockData(user._id);
+    setSubmittedItems([]);
+    setLastMock(null);
+    fetchUserMockData(user._id, detailsTicket.current);
   };
 
   // ✅ Close Modal
   const closeModal = () => {
+    detailsTicket.current += 1;
     setSelectedUser(null);
     setIsModalOpen(false);
+    setSubmittedItems([]);
+    setLastMock(null);
   };
 
   const updateItem = (index: number, field: keyof ItemType, value: string) => {
@@ -178,6 +211,20 @@ const TableAdmin = ({
     setItems((prev) => prev.filter((_, i) => i !== index));
   };
 
+  // One mutation at a time per row: a second click on the same row while its
+  // write is pending is ignored (the button is also disabled while pending), so
+  // one intended action can never become two writes or two refreshes.
+  const startRowMutation = (id: string): boolean => {
+    if (pendingRowsRef.current.has(id)) return false;
+    pendingRowsRef.current.add(id);
+    setPendingRowIds([...pendingRowsRef.current]);
+    return true;
+  };
+  const endRowMutation = (id: string): void => {
+    pendingRowsRef.current.delete(id);
+    setPendingRowIds([...pendingRowsRef.current]);
+  };
+
   // Block/Unblock. The row object is passed in because there is no local list
   // to look it up in any more. A successful mutation refreshes the authoritative
   // server query, so the matching count and the row set follow the change (a
@@ -185,6 +232,7 @@ const TableAdmin = ({
   const onToggleBlockUser = async (user: StudentRow) => {
     const userId = user._id;
     const newStatus = user.isDeleted ? "active" : "blocked";
+    if (!startRowMutation(userId)) return;
     try {
       await http.put(`${API_BASE}/api/v1/user/block/${userId}`, {
         isDeleted: !user.isDeleted,
@@ -194,10 +242,13 @@ const TableAdmin = ({
     } catch (error) {
       console.error("Error toggling user block status:", error);
       toast.error("Failed to toggle user block status");
+    } finally {
+      endRowMutation(userId);
     }
   };
 
   const onChangeStatus = async (_id: string, value: string) => {
+    if (!startRowMutation(_id)) return;
     try {
       const response = await http.put(`${API_BASE}/api/v1/user/status/${_id}`, {
         status: value,
@@ -217,6 +268,8 @@ const TableAdmin = ({
         error.response?.data?.message ||
         `⚠ Failed to update status (Error: ${error.code})`;
       toast.error(errorMessage);
+    } finally {
+      endRowMutation(_id);
     }
   };
 
@@ -248,6 +301,11 @@ const TableAdmin = ({
 
   const saveAllData = async () => {
     if (!selectedUser) return;
+    // Deterministic guard: a ref is checked synchronously, so two clicks in the
+    // same tick cannot both start this multi-write workflow.
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
 
     // Mock entitlements appear on the row and in the details modal; a confirmed
     // save refreshes the server page once, after every write has settled.
@@ -342,6 +400,9 @@ const TableAdmin = ({
     }
 
     if (mutated) onMutationSuccess();
+
+    savingRef.current = false;
+    setSaving(false);
   };
 
   return (
@@ -440,6 +501,11 @@ const TableAdmin = ({
           <span className="text-gray-600">Search: &quot;{query.search}&quot;</span>
         )}
       </div>
+      {notice && !loading && !error && (
+        <div role="status" className="mb-2 text-xs sm:text-sm text-amber-700">
+          {notice}
+        </div>
+      )}
 
       <div className="overflow-x-auto">
         <table className="table-auto w-full border-collapse text-[#00000f]">
@@ -501,6 +567,7 @@ const TableAdmin = ({
                     aria-label="User status"
                     value={user.status ?? ""}
                     onChange={(e) => onChangeStatus(user._id, e.target.value)}
+                    disabled={pendingRowIds.includes(user._id)}
                     className={`px-2 py-1 border rounded w-full sm:w-auto text-xs sm:text-sm md:text-base font-semibold shadow-sm transition-all duration-300 ease-in-out
       ${
         user.status === "active"
@@ -527,14 +594,19 @@ const TableAdmin = ({
                   </button>
                   <button
                     onClick={() => onToggleBlockUser(user)}
+                    disabled={pendingRowIds.includes(user._id)}
                     className={`px-5 py-2 w-full sm:w-28 rounded-lg font-semibold text-sm uppercase tracking-wide transition-all duration-300 ease-in-out  flex items-center justify-center gap-1 
     ${
       user.isDeleted
         ? "bg-red-600 text-white hover:bg-red-700"
         : "bg-yellow-400 text-black hover:bg-yellow-500"
-    }`}
+    } disabled:opacity-60 disabled:cursor-not-allowed`}
                   >
-                    {user.isDeleted ? "Unblock" : "Block"}
+                    {pendingRowIds.includes(user._id)
+                      ? "Working…"
+                      : user.isDeleted
+                      ? "Unblock"
+                      : "Block"}
                   </button>
                 </td>
               </tr>
@@ -1070,9 +1142,10 @@ const TableAdmin = ({
                 <div className="ml-auto flex items-center gap-4 mr-4">
                   <button
                     onClick={saveAllData}
-                    className="bg-green-600 text-white px-5 py-2 rounded-xl font-semibold shadow-sm hover:bg-green-700 hover:shadow-md hover:scale-105 transition-all duration-300 ease-in-out flex items-center gap-2"
+                    disabled={saving}
+                    className="bg-green-600 text-white px-5 py-2 rounded-xl font-semibold shadow-sm hover:bg-green-700 hover:shadow-md hover:scale-105 transition-all duration-300 ease-in-out flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:scale-100"
                   >
-                    ✅ Save
+                    {saving ? "Saving…" : "✅ Save"}
                   </button>
 
                   <button
