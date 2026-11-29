@@ -1,13 +1,12 @@
 "use client";
 
 import http from "@/lib/http";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import DonutChart from "@/components/DonutChart";
-import TableAdmin, { User as AdminUser } from "@/components/tableAdmin";
+import TableAdmin from "@/components/tableAdmin";
 import DatePicker from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
 import { motion } from "framer-motion";
-import { API_BASE } from "@/lib/config";
 import {
   ADMIN_STATS_ERROR_MESSAGE,
   calendarDayKeyFromLocalDate,
@@ -20,23 +19,23 @@ import {
   type AdminStats,
   type AdminStatsState,
 } from "@/lib/adminStats";
-
-/* =========================
-   Types
-   ========================= */
-
-// Reuse/admin user shape (same fields used by TableAdmin)
-type UserDoc = AdminUser;
+import {
+  DEFAULT_STUDENT_PAGE_SIZE,
+  SEARCH_DEBOUNCE_MS,
+  createStudentListController,
+  initialStudentListState,
+  resolveSearchTransition,
+  type StudentAccountState,
+  type StudentListQuery,
+  type StudentListState,
+  type StudentStatusFilter,
+} from "@/lib/adminStudents";
 
 /* =========================
    Component
    ========================= */
 
 const DashboardPage = () => {
-  /* -------- Table rows: still the legacy bulk request (P1-F replaces it) -------- */
-  const [allUsers, setAllUsers] = useState<UserDoc[]>([]);
-  const [tableLoading, setTableLoading] = useState<boolean>(true);
-
   /* -------- KPI cards: population-wide statistics (P1-E) -------- */
   const [statsState, setStatsState] = useState<AdminStatsState>(() => initialAdminStatsState());
   const [statsController] = useState(() =>
@@ -46,58 +45,52 @@ const DashboardPage = () => {
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>("");
 
-  /* -------- Fetch the table's rows (unchanged contract for TableAdmin) -------- */
+  /* -------- Student table: one authoritative server-side query (P1-F) -------- */
+  // The raw box and the effective (debounced) search are separate on purpose:
+  // typing stays immediate while the request only follows the settled value.
+  const [searchInput, setSearchInput] = useState<string>("");
+  const [search, setSearch] = useState<string>("");
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [status, setStatus] = useState<StudentStatusFilter>("all");
+  const [accountState, setAccountState] = useState<StudentAccountState>("all");
+  const [page, setPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<StudentListQuery["pageSize"]>(
+    DEFAULT_STUDENT_PAGE_SIZE
+  );
+  // The first render already represents "a request is about to be issued", so
+  // the empty table is never shown as if it were a completed empty search.
+  const [listState, setListState] = useState<StudentListState>(() =>
+    initialStudentListState(true)
+  );
+  const [listController] = useState(() =>
+    createStudentListController({
+      client: http,
+      onChange: (next) => {
+        setListState(next);
+        // The backend may correct an out-of-range page. Adopt the page it
+        // actually served; the request effect skips it because the controller
+        // already holds that exact result.
+        const served = next.result;
+        if (served) {
+          setPage((current) => (served.page !== current ? served.page : current));
+        }
+      },
+    })
+  );
+
+  const query = useMemo<StudentListQuery>(
+    () => ({ search, status, accountState, page, pageSize }),
+    [search, status, accountState, page, pageSize]
+  );
+
+  // Latest effective query for the debounce callback, so a filter changed
+  // during the debounce window is not reverted when the timer fires.
+  const queryRef = useRef<StudentListQuery>(query);
   useEffect(() => {
-    const ctrl = new AbortController();
+    queryRef.current = query;
+  }, [query]);
 
-    (async () => {
-      try {
-        setTableLoading(true);
-
-        // Unchanged legacy request: the table keeps its existing rows and
-        // loading contract until P1-F migrates it. This request no longer feeds
-        // any KPI card.
-        const { data } = await http.get(`${API_BASE}/api/v1/admin/users`, {
-          params: {
-            page: 1,
-            limit: 1000,
-            role: "user",
-          },
-          signal: ctrl.signal,
-        });
-
-        // Still filter by role on client for extra safety
-        const batch: UserDoc[] = (data?.users || []).filter(
-          (u: UserDoc) => u.role === "user"
-        );
-
-        // De-duplicate by _id in case the server ever returns duplicates
-        const seen = new Set<string>();
-        const unique: UserDoc[] = [];
-        for (const u of batch) {
-          const id = String(u._id);
-          if (!seen.has(id)) {
-            seen.add(id);
-            unique.push(u);
-          }
-        }
-
-        setAllUsers(unique);
-      } catch (err: any) {
-        if (err?.name !== "CanceledError") {
-          console.error("Failed to load users:", err?.message || err);
-        }
-      } finally {
-        setTableLoading(false);
-      }
-    })();
-
-    return () => {
-      ctrl.abort();
-    };
-  }, []);
-
-  /* -------- Initial statistics: one request, server Dhaka defaults -------- */
+  /* -------- Statistics: initial request uses the server's Dhaka defaults -------- */
   useEffect(() => {
     let active = true;
 
@@ -118,7 +111,39 @@ const DashboardPage = () => {
     };
   }, [statsController]);
 
-  /* -------- Handlers -------- */
+  /* -------- Search box: 400 ms debounce, one coherent transition -------- */
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      // Validate the settled value exactly as the backend will. An unusable
+      // term is reported and never sent, so the effective search does not
+      // silently become something the user did not type.
+      const transition = resolveSearchTransition(searchInput, queryRef.current);
+      if (!transition.ok) {
+        setSearchError(transition.message);
+        return;
+      }
+      setSearchError(null);
+      // Search and the page reset land in the same render, so no request is
+      // ever issued with the new search and the previous page.
+      setSearch(transition.query.search);
+      setPage(transition.query.page);
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  /* -------- List request: follows the effective query only -------- */
+  useEffect(() => {
+    if (listController.matchesServed(query)) return;
+    void listController.request(query);
+  }, [listController, query]);
+
+  // Cancel an in-flight list request when the page unmounts.
+  useEffect(() => {
+    return () => listController.cancel();
+  }, [listController]);
+
+  /* -------- Statistics handlers -------- */
 
   const handleDateChange = (date: Date | null) => {
     setSelectedDate(date);
@@ -158,6 +183,39 @@ const DashboardPage = () => {
     }
   };
 
+  /* -------- Table handlers -------- */
+
+  const handleSearchInputChange = (value: string) => setSearchInput(value);
+
+  const handleStatusChange = (value: StudentStatusFilter) => {
+    setStatus(value);
+    // Resetting the page here (not in a later effect) keeps the change to one
+    // effective query, so no request is issued with the old page.
+    setPage(1);
+  };
+
+  const handleAccountStateChange = (value: StudentAccountState) => {
+    setAccountState(value);
+    setPage(1);
+  };
+
+  const handlePageChange = (next: number) => setPage(Math.max(1, next));
+
+  const handlePageSizeChange = (size: StudentListQuery["pageSize"]) => {
+    setPageSize(size);
+    setPage(1);
+  };
+
+  const handleRetryList = () => {
+    void listController.retry();
+  };
+
+  // A confirmed mutation re-reads the current server query, so the rows and the
+  // matching count follow the change and the active filters are preserved.
+  const handleMutationSuccess = () => {
+    void listController.refresh();
+  };
+
   /* -------- Derived KPI values -------- *
    * A card only renders a count that belongs to the current selection. While a
    * request is in flight for a new selection its card shows no number, so the
@@ -165,14 +223,35 @@ const DashboardPage = () => {
    * request shows no number and a visible error, never a zero. */
   const stats: AdminStats | null = statsState.stats;
   const dayKey = selectedDate ? calendarDayKeyFromLocalDate(selectedDate) : null;
-  const dayValue =
-    selectedDate === null ? 0 : stats && stats.dayKey === dayKey ? stats.dayCount : null;
-  const monthValue =
-    stats && selectedMonthKey !== "" && stats.monthKey === selectedMonthKey
-      ? stats.monthCount
-      : null;
+  const dayMatches = Boolean(stats && selectedDate !== null && stats.dayKey === dayKey);
+  const dayValue = selectedDate === null ? 0 : dayMatches ? (stats as AdminStats).dayCount : null;
+  const monthMatches = Boolean(stats && selectedMonthKey !== "" && stats.monthKey === selectedMonthKey);
+  const monthValue = monthMatches ? (stats as AdminStats).monthCount : null;
   const totalValue = stats ? stats.totalStudents : null;
   const monthLabel = monthLabelFromKey(selectedMonthKey || (stats ? stats.monthKey : ""));
+
+  /**
+   * The shared DonutChart renders "No Data" for a zero, and it cannot be
+   * changed in this slice (LUM-I60). This note is what makes a *verified* zero
+   * distinguishable from loading, failure or unavailable data, and it labels a
+   * retained figure after a failed same-selection refresh.
+   */
+  const cardNote = (value: number | null, retrieved: boolean): string | null => {
+    if (value === null || !retrieved) return null;
+    if (statsState.error) return "Last successful value";
+    if (value === 0) return "Verified 0";
+    return null;
+  };
+
+  const dayNote = cardNote(dayValue, dayMatches);
+  const monthNote = cardNote(monthValue, monthMatches);
+  const totalNote = cardNote(totalValue, stats !== null);
+
+  const rows = listState.result ? listState.result.users : [];
+  const total = listState.result ? listState.result.total : 0;
+  const totalPopulation = listState.result ? listState.result.totalPopulation : 0;
+  const totalPages = listState.result ? listState.result.totalPages : 1;
+  const hasMore = listState.result ? listState.result.hasMore : false;
 
   /* =========================
      UI (compact KPI cards)
@@ -200,6 +279,10 @@ const DashboardPage = () => {
               <DonutChart completedCount={dayValue} totalCount={dayValue || 1} />
             </div>
           </div>
+
+          {dayNote && (
+            <div className="text-[11px] mt-1 text-slate-500 text-center">{dayNote}</div>
+          )}
 
           <div className="mt-1.5 flex items-center justify-center gap-1">
             <label
@@ -230,6 +313,10 @@ const DashboardPage = () => {
               <DonutChart completedCount={monthValue} totalCount={monthValue || 1} />
             </div>
           </div>
+
+          {monthNote && (
+            <div className="text-[11px] mt-1 text-slate-500 text-center">{monthNote}</div>
+          )}
 
           <div className="mt-1.5 flex items-center justify-center gap-1">
             <label
@@ -267,10 +354,8 @@ const DashboardPage = () => {
             </div>
           </div>
 
-          {tableLoading && (
-            <div className="text-[11px] mt-1.5 text-slate-500 text-center">
-              Loading all users…
-            </div>
+          {totalNote && (
+            <div className="text-[11px] mt-1 text-slate-500 text-center">{totalNote}</div>
           )}
         </div>
       </div>
@@ -299,8 +384,26 @@ const DashboardPage = () => {
 
       <div className="mt-1 sm:mt-1 bg-white border border-slate-200/70 shadow-sm rounded-xl">
         <div className="p-1 sm:p-1 overflow-x-auto">
-          {/* Single source of data for TableAdmin */}
-          <TableAdmin rows={allUsers} externalLoading={tableLoading} />
+          {/* The dashboard owns the query; the table renders exactly one page. */}
+          <TableAdmin
+            query={query}
+            searchInput={searchInput}
+            searchError={searchError}
+            rows={rows}
+            loading={listState.loading}
+            error={listState.error}
+            total={total}
+            totalPopulation={totalPopulation}
+            totalPages={totalPages}
+            hasMore={hasMore}
+            onSearchInputChange={handleSearchInputChange}
+            onStatusChange={handleStatusChange}
+            onAccountStateChange={handleAccountStateChange}
+            onPageChange={handlePageChange}
+            onPageSizeChange={handlePageSizeChange}
+            onRetry={handleRetryList}
+            onMutationSuccess={handleMutationSuccess}
+          />
         </div>
       </div>
     </div>

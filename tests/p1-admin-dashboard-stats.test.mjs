@@ -710,11 +710,15 @@ test("request dependencies are stable: one request produces exactly one call", a
    Dashboard wiring (source assertions)
    ========================= */
 
-test("the dashboard uses the shared HTTP client and configured API origin", () => {
+test("the dashboard uses the shared HTTP client and the statistics helper", () => {
   assert.match(dashboard, /import http from "@\/lib\/http";/);
-  assert.match(dashboard, /import \{ API_BASE \} from "@\/lib\/config";/);
   assert.match(dashboard, /\bcreateAdminStatsController\(\{ client: http, onChange: setStatsState \}\)/);
   assert.match(dashboard, /from "@\/lib\/adminStats";/);
+  // P1-F (superseded expectation): the page no longer issues any HTTP call of
+  // its own. The legacy bulk list is gone and both endpoints are owned by their
+  // helper modules, so `API_BASE` is no longer imported here.
+  assert.equal(/import \{ API_BASE \}/.test(dashboard), false);
+  assert.equal(/http\.(get|post|put|delete)\(/.test(dashboard), false);
   // The endpoint and origin live in one place, so a second copy cannot drift.
   assert.equal(dashboard.includes("/api/v1/admin/students/stats"), false);
   assert.equal(dashboard.includes("ADMIN_STATS_URL"), false);
@@ -754,8 +758,12 @@ test("the three KPI cards read their counts from the statistics response", () =>
   assert.match(dashboard, /completedCount=\{monthValue\} totalCount=\{monthValue \|\| 1\}/);
   assert.match(dashboard, /completedCount=\{totalValue\}/);
   assert.match(dashboard, /const totalValue = stats \? stats\.totalStudents : null;/);
-  assert.match(dashboard, /stats\.dayKey === dayKey \? stats\.dayCount : null/);
-  assert.match(dashboard, /stats\.monthKey === selectedMonthKey\s*\?\s*stats\.monthCount\s*:\s*null/);
+  // P1-F (superseded expectation): the value expressions are now named matches
+  // so a card can also reason about staleness, but the mapping is unchanged.
+  assert.match(dashboard, /const dayValue = selectedDate === null \? 0 : dayMatches \? \(stats as AdminStats\)\.dayCount : null;/);
+  assert.match(dashboard, /const monthValue = monthMatches \? \(stats as AdminStats\)\.monthCount : null;/);
+  assert.match(dashboard, /stats\.dayKey === dayKey/);
+  assert.match(dashboard, /stats\.monthKey === selectedMonthKey/);
 });
 
 test("the existing KPI labels are unchanged", () => {
@@ -786,7 +794,9 @@ test("day and month selections are independent state", () => {
 test("a cleared day sends no request and displays zero", () => {
   const dateHandler = between(dashboard, "const handleDateChange", "const handleMonthChange");
   assert.match(dateHandler, /if \(!date\) return;/);
-  assert.match(dashboard, /selectedDate === null \? 0 : stats && stats\.dayKey === dayKey \? stats\.dayCount : null/);
+  // P1-F (superseded expectation): the same rule, expressed through the named
+  // `dayMatches` guard so a retained figure can be labelled stale.
+  assert.match(dashboard, /const dayValue = selectedDate === null \? 0 : dayMatches \? \(stats as AdminStats\)\.dayCount : null;/);
   assert.equal(/date:\s*""/.test(dashboard), false, "an empty date parameter is never sent");
   assert.equal(/date:\s*""/.test(helper), false);
 });
@@ -809,30 +819,36 @@ test("loading, error and retry states are explicit", () => {
 });
 
 test("statistics requests are not triggered by the table", () => {
-  const tableEffect = between(
+  // P1-F (superseded expectation): the legacy table effect no longer exists, so
+  // the scope is now the list-request block itself.
+  const listEffect = between(
     dashboard,
-    "/* -------- Fetch the table's rows",
-    "/* -------- Initial statistics"
+    "/* -------- List request:",
+    "/* -------- Statistics handlers"
   );
-  assert.equal(/statsController\.request/.test(tableEffect), false, "table fetch never requests statistics");
-  assert.equal(/setStatsState/.test(tableEffect), false);
-  assert.match(tableEffect, /limit: 1000/);
-  assert.match(tableEffect, /role: "user"/);
+  assert.equal(/statsController/.test(listEffect), false, "the list effect never requests statistics");
+  assert.equal(/setStatsState/.test(listEffect), false);
+  assert.equal(/setSelectedDate|setSelectedMonthKey/.test(listEffect), false);
+  assert.match(listEffect, /listController\.request\(query\)/);
 
-  // Exactly four request sites: initial, day, month, retry. No polling.
+  // Exactly four statistics request sites: initial, day, month, retry. The
+  // single setTimeout in the page is the approved search debounce, not polling.
   const requestCalls = dashboard.match(/statsController\.request\(/g) || [];
   assert.equal(requestCalls.length, 4);
-  assert.equal(/setInterval|setTimeout/.test(dashboard), false, "no polling");
+  assert.equal(/setInterval/.test(dashboard), false, "no polling");
 });
 
-test("the legacy table request is retained unchanged for P1-F", () => {
-  assert.match(dashboard, /const \{ data \} = await http\.get\(`\$\{API_BASE\}\/api\/v1\/admin\/users`/);
-  const limits = [...dashboard.matchAll(/limit:\s*(\d+)/g)].map((match) => Number(match[1]));
-  assert.deepEqual(limits, [1000], "the bulk limit is unchanged and never increased");
-  assert.match(dashboard, /setAllUsers\(unique\)/);
-  assert.match(dashboard, /<TableAdmin rows=\{allUsers\} externalLoading=\{tableLoading\} \/>/);
-  assert.match(dashboard, /const \[tableLoading, setTableLoading\] = useState<boolean>\(true\);/);
-  assert.equal(/rows=\{(?!allUsers)/.test(dashboard), false, "the table keeps its full row array");
+test("the KPI values are independent of the student list", () => {
+  // P1-F (superseded expectation - this replaced "the legacy table request is
+  // retained unchanged for P1-F"): the bulk request is gone, and no KPI figure
+  // may be derived from the list state or its rows.
+  assert.equal(/api\/v1\/admin\/users/.test(dashboard), false);
+  assert.equal(/limit:\s*\d+/.test(dashboard), false);
+  assert.equal(/allUsers|setAllUsers/.test(dashboard), false);
+  assert.equal(/rows\.length/.test(dashboard), false, "no KPI is computed from returned rows");
+  assert.match(dashboard, /const totalValue = stats \? stats\.totalStudents : null;/);
+  assert.equal(/totalValue\s*=.*listState/.test(dashboard), false, "the KPI total never reads list state");
+  assert.match(dashboard, /<TableAdmin/);
 });
 
 test("the statistics module is imported only by the Admin dashboard", () => {
