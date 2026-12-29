@@ -13,6 +13,7 @@ export const TEACHER_EMAIL_MAP: Record<string, string> = {
   Sadman: "salim.sadman.luminedge@gmail.com",
   Juthi: "juthiluminedge@gmail.com",
   Mahi: "mahi.luminedge@gmail.com",
+  T_Admin: "arif.luminedge@gmail.com"
   // Arnab: "rzarnab150@gmail.com",
   // Rahul: "rahul1921@cseku.ac.bd",
 };
@@ -52,6 +53,7 @@ export const TEACHER_COLOR_MAP: Record<string, string> = {
   Sadman: "bg-orange-600 text-white",
   Juthi: "bg-violet-600 text-white",
   Mahi: "bg-teal-600 text-white",
+  T_Admin: "bg-gray-600 text-white",
   // Rahul: "bg-teal-600 text-white" / "bg-gray-600 text-white",
 };
 
